@@ -53,6 +53,10 @@ def mark_applied(conn: sqlite3.Connection, items: list[tuple[int, float]], equit
             equity += amount
 
 
+def applied_total(conn: sqlite3.Connection) -> float:
+    return conn.execute("SELECT COALESCE(SUM(amount_usdt), 0) FROM deposits WHERE applied_at IS NOT NULL").fetchone()[0]
+
+
 def peak_scale_since(conn: sqlite3.Connection, ts: str) -> float:
     """Peak scaling owed for deposits applied after `ts` (a crash before the state was saved)."""
     scale = 1.0

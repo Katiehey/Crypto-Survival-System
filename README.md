@@ -195,6 +195,23 @@ upgrading to this version. Tests: `python test_deposits.py`
 
 ---
 
+## Real orders (trend filter)
+
+Locked by default. Both are needed in `.env`: `TRADING_MODE=live` and `LIVE_MAX_USDT` above 0 (the most the
+bot may hold in BTC). `STARTING_CAPITAL` must match the USDT you set aside for it.
+
+- Live mode uses its own files (`data/trading_live.db`, `ops/*_live.json`); paper results never mix in.
+- `python bot.py --live-check` compares the account with the bot's records. It places no orders.
+- After sending money to the exchange, run `python bot.py --deposit <amount>`. On KuCoin, move it from
+  Funding to Trading first.
+- Each order is saved before it is sent and looked up by its own id if the reply is lost, so it is never sent
+  twice. If the account holds less than the records say, the bot stops ordering and alerts you.
+- Use an API key with spot trading only and withdrawals disabled.
+
+Tests, no network or keys: `python test_live.py`
+
+---
+
 ## Deployment (Oracle Cloud)
 
 The bot runs persistently on an Oracle Cloud free-tier VM with two tmux windows:

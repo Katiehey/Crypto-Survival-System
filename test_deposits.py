@@ -116,10 +116,10 @@ def test_bad_amounts_and_cli():
         except ValueError: pass
     sys.argv = ["bot.py", "--deposit", "10"]; bot.main()
     c = sqlite3.connect(config.DB_PATH); assert [a for _, a in ledger.pending(c)] == [10.0]
-    config.TRADING_MODE = "live"
-    try: bot.main(); raise AssertionError("live accepted")
+    config.STRATEGY = "consensus"                            # the old engine does not handle deposits
+    try: bot.main(); raise AssertionError("consensus accepted")
     except SystemExit: pass
-    finally: config.TRADING_MODE = "paper"
+    finally: config.STRATEGY = "trend_filter"
 
 
 def test_old_database_without_deposits_table():

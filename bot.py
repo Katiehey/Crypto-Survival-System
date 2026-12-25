@@ -38,6 +38,7 @@ import requests
 
 import config
 import ledger
+import live_engine
 from agents import ConsensusEngine
 from risk import RiskEngine
 from strategy import RegimeDetector, TradingStrategy
@@ -485,6 +486,15 @@ class PaperTradingEngine:
         logger.info(f"[PAPER] ADD: price={actual:.2f}, size=${size_usdt:.2f}, "
                     f"blended entry={pos['entry_price']:.2f}")
 
+    def clip(self, size: float) -> float:
+        return size
+
+    def deposit(self, amount: float) -> None:
+        self.balance += amount
+
+    def deposit_arrived(self, amount: float) -> bool:
+        return True
+
     def equity(self, price: float) -> float:
         """Balance plus unrealised PnL of an open long."""
         if not self.in_trade:
@@ -586,6 +596,14 @@ class TradingBot:
     def __init__(self, live_override: bool = False):
         """Initialise exchange, risk engine, consensus engine, and paper trading state."""
         self.live       = live_override or (config.TRADING_MODE == "live")
+        self.mode       = "LIVE" if self.live else "PAPER"
+        live_trend      = self.live and config.STRATEGY == "trend_filter"
+        if live_trend:
+            if config.TRADING_MODE != "live":
+                raise SystemExit("Set TRADING_MODE=live in .env; --live alone would mix paper and live records.")
+            if config.LIVE_MAX_USDT < config.TREND_MIN_TOPUP_USDT:
+                raise SystemExit("Real orders are locked. Set LIVE_MAX_USDT in .env to the most the bot may invest.")
+            self._lock  = live_engine.single_instance_lock()
         self.exchange   = build_exchange(self.live)
         self.risk       = RiskEngine()
         self.consensus  = ConsensusEngine()
@@ -607,12 +625,23 @@ class TradingBot:
             restored_bal = state.get("balance", config.STARTING_CAPITAL)
             self.paper_eng = PaperTradingEngine(restored_bal)
 
+        self.engine = self.paper_eng       # what the trend filter trades through
+        self._order_retry_at = 0.0
+        self._order_alert_at = 0.0
+        if live_trend:
+            if self.db.execute("SELECT 1 FROM trades WHERE mode IS NOT 'live'").fetchone():
+                raise SystemExit(f"{config.DB_PATH} contains paper trades. Live trading needs its own DB_PATH.")
+            self.engine = live_engine.LiveSpotEngine(self.exchange, self.db)
+            self.risk.current_balance = self.engine.balance
+
         # Trend-filter: reconstruct long/flat position across restarts. Positions
         # here last months, so an in-memory-only PaperTradingEngine would "forget"
         # it holds BTC after a cron restart and re-buy. Persisted state prevents that.
         self._trend_last_ts: str | None = None
         if config.STRATEGY == "trend_filter":
             ts = load_trend_state()
+            if live_trend and ts and ts.get("mode") != "LIVE":
+                raise SystemExit(f"{config.TREND_STATE_FILE} is from paper mode. Live trading needs its own file.")
             self._trend_last_ts = ts.get("last_decision_ts")
             if ts.get("peak_equity"):
                 # Closed trades cannot show a peak reached while holding.
@@ -634,6 +663,8 @@ class TradingBot:
                     f"entry={self.paper_eng.position.get('entry_price')} "
                     f"last_decision={self._trend_last_ts}"
                 )
+            elif live_trend:
+                logger.info(f"[TREND] Live ledger: ${self.engine.cash:.2f} cash, {self.engine.btc:.8f} BTC")
             else:
                 logger.info(f"[TREND] Restored FLAT (last_decision={self._trend_last_ts})")
 
@@ -709,7 +740,19 @@ class TradingBot:
     def _tick(self):
         """Single iteration of the trading loop — dispatch to the configured strategy."""
         if config.STRATEGY == "trend_filter":
-            return self._tick_trend_filter()
+            if time.monotonic() < self._order_retry_at:
+                return
+            try:
+                return self._tick_trend_filter()
+            except live_engine.LiveOrderError as e:
+                # The day is not marked as decided, so the whole decision is retried.
+                logger.error(f"[TREND] {e}")
+                refused = isinstance(e, live_engine.OrderRefused)
+                self._order_retry_at = time.monotonic() + (900 if refused else 0)
+                if time.monotonic() >= self._order_alert_at:
+                    send_telegram(f"⚠️ [{self.mode}] {e}")
+                    self._order_alert_at = time.monotonic() + 3600
+                return
         return self._tick_consensus()
 
     def _tick_trend_filter(self):
@@ -721,6 +764,9 @@ class TradingBot:
         """
         symbol = config.TRADING_PAIR
         period = config.TREND_SMA_PERIOD
+
+        if self.live:
+            self._settle_live_orders()
 
         if self.risk.kill_switch and not self.risk.stopped_by_drawdown():
             logger.debug("[TREND] Kill switch engaged manually — no action")
@@ -760,7 +806,7 @@ class TradingBot:
             return
 
         want_long = close > sma
-        holding = bool(self.paper_eng and self.paper_eng.in_trade)
+        holding = bool(self.engine and self.engine.in_trade)
         if self.risk.kill_switch and not holding:
             # Automatic stop: restart on a FRESH buy signal (a close below the average, then
             # one above). Without the close below, it would rebuy the day after selling.
@@ -773,14 +819,14 @@ class TradingBot:
                 self._log_trend_decision(close, sma, want_long, "stopped")
                 return
             self.risk.disengage_kill_switch()          # also resets the saved peak
-            self.risk.peak_balance = self.paper_eng.balance
-            send_telegram("🔄 Kill switch reset: fresh buy signal, trading again [PAPER]")
+            self.risk.peak_balance = self.engine.balance
+            send_telegram(f"🔄 Kill switch reset: fresh buy signal, trading again [{self.mode}]")
 
         breached = self.risk.kill_switch               # stopped but still holding: finish the sale
         if holding:
-            breached |= self.risk.mark_to_market(self.paper_eng.balance, self.paper_eng.equity(close))
-        elif self.paper_eng:
-            self.risk.update_balance(self.paper_eng.balance)
+            breached |= self.risk.mark_to_market(self.engine.balance, self.engine.equity(close))
+        elif self.engine:
+            self.risk.update_balance(self.engine.balance)
 
         logger.info(
             f"[TREND] candle={last_ts.date()} close={close:.2f} SMA{period}={sma:.2f} "
@@ -793,12 +839,9 @@ class TradingBot:
         elif breached:
             # Sell first: an engaged switch stops all trading, which would strand the BTC.
             action = self._trend_exit(close, last_ts, reason="KILL_SWITCH")
-            if not self.risk.kill_switch:      # exit costs only add to the drawdown; belt and braces
-                self.risk._engage_kill_switch("Drawdown limit reached while holding")
         if holding and self.risk.kill_switch:
             self._stop_saw_below = bool(close <= sma)
-            send_telegram(f"🛑 KILL SWITCH: sold to cash and stopped [PAPER]\n{self.risk.summary()}\n"
-                          f"Restarts by itself at the next fresh buy signal")
+            self._announce_stop()
             self._trend_last_ts = last_ts_iso
             self._persist_trend_state(last_ts_iso)
             self._log_trend_decision(close, sma, close > sma, action)
@@ -816,20 +859,38 @@ class TradingBot:
         self._persist_trend_state(last_ts_iso)
         self._log_trend_decision(close, sma, want_long, action)
 
+    def _settle_live_orders(self) -> None:
+        """Finish anything a crash or lost connection interrupted, before deciding anything new."""
+        self.engine.resolve()
+        result = self.engine.unbooked_exit()
+        if result:
+            self._book_exit(result)
+            if self.risk.kill_switch:
+                self._stop_saw_below = False
+                self._announce_stop()
+
+    def _announce_stop(self) -> None:
+        send_telegram(f"🛑 KILL SWITCH: sold to cash and stopped [{self.mode}]\n{self.risk.summary()}\n"
+                      f"Restarts by itself at the next fresh buy signal")
+
     def _apply_deposits(self, price: float) -> None:
         """Move queued deposits into the paper balance."""
-        items = ledger.pending(self.db) if self.paper_eng else []
+        items = ledger.pending(self.db) if self.engine else []
         if not items:
             return
-        total, equity = sum(amount for _, amount in items), self.paper_eng.equity(price)
+        total, equity = sum(amount for _, amount in items), self.engine.equity(price)
+        if not self.engine.deposit_arrived(total):
+            send_telegram(f"⚠️ [{self.mode}] ${total:.2f} was recorded as a deposit but is not in the trading "
+                          f"account yet. Will check again tomorrow.")
+            return
         # Commit first: after a crash the restart rebuilds the balance from the ledger,
         # so a deposit is never lost or counted twice.
         ledger.mark_applied(self.db, items, equity)
-        self.risk.current_balance = self.paper_eng.balance
+        self.risk.current_balance = self.engine.balance
         self.risk.apply_deposit(total, equity)
-        self.paper_eng.balance += total
+        self.engine.deposit(total)
         logger.info(f"[TREND] Deposit applied: ${total:.2f} | {self.risk.summary()}")
-        send_telegram(f"💵 Deposit added [PAPER]: ${total:.2f}\n"
+        send_telegram(f"💵 Deposit added [{self.mode}]: ${total:.2f}\n"
                       f"Balance=${self.risk.current_balance:.2f}")
 
     def _trend_top_up(self, price: float) -> bool:
@@ -838,24 +899,26 @@ class TradingBot:
         Sized from idle cash, not from the deposit, so small deposits accumulate and
         a crash between deposit and purchase corrects itself on the next decision.
         """
-        size = round(self.paper_eng.balance * config.TREND_POSITION_PCT
-                     - self.paper_eng.position["size_usdt"], 2)
+        size = round(self.engine.balance * config.TREND_POSITION_PCT
+                     - self.engine.position["size_usdt"], 2)
+        size = self.engine.clip(size)
         if size < config.TREND_MIN_TOPUP_USDT:
             return False
-        self.paper_eng.add(price, size)
-        self.risk.current_balance = self.paper_eng.balance
-        send_telegram(f"🟢 TREND: added to LONG [PAPER]\nBTC @ {price:.2f} | Size=${size:.2f}")
+        self.engine.add(price, size)
+        self.risk.current_balance = self.engine.balance
+        send_telegram(f"🟢 TREND: added to LONG [{self.mode}]\nBTC @ {price:.2f} | Size=${size:.2f}")
         return True
 
     def _trend_enter(self, price: float, candle_ts) -> str:
         """Go all-in long. Reuses the paper engine's slippage+fee accounting."""
-        size = round(self.risk.current_balance * config.TREND_POSITION_PCT, 2)
+        size = self.engine.clip(round(self.risk.current_balance * config.TREND_POSITION_PCT, 2))
         # Levels are unused by this strategy (no SL/TP); pass placeholders far away
         # so any stray check_exit call can never trigger.
         levels = {"stop_loss": price * 0.01, "take_profit": price * 100}
-        self.paper_eng.enter("BUY", price, size, levels, regime="trend_up")
+        self.engine.enter("BUY", price, size, levels, regime="trend_up")
+        self.risk.current_balance = self.engine.balance
         send_telegram(
-            f"🟢 TREND: entered LONG [PAPER]\n"
+            f"🟢 TREND: entered LONG [{self.mode}]\n"
             f"BTC @ {price:.2f} (close > SMA{config.TREND_SMA_PERIOD})\n"
             f"Size=${size:.2f} | Balance=${self.risk.current_balance:.2f}"
         )
@@ -863,29 +926,39 @@ class TradingBot:
 
     def _trend_exit(self, price: float, candle_ts, reason: str = "TREND_FLIP") -> str:
         """Go all-out to cash on a trend flip. Books PnL to risk + trades table."""
-        result = self.paper_eng.force_exit(price, reason=reason)
+        result = self.engine.force_exit(price, reason=reason)
         if result:
-            result["regime"] = "trend_down"
-            # record_trade adds the full PnL, so start from the balance before entry fees.
-            self.risk.current_balance = self.paper_eng.balance - result["pnl_usdt"]
-            self.risk.record_trade(result["pnl_usdt"])
-            log_trade(self.db, result)
-            send_telegram(
-                f"🔴 TREND: exited to CASH [PAPER]\n"
-                f"BTC @ {result['exit_price']:.2f} ({'kill switch' if reason == 'KILL_SWITCH' else f'close < SMA{config.TREND_SMA_PERIOD}'})\n"
-                f"PnL: ${result['pnl_usdt']:+.4f} ({result['pnl_pct']:+.2f}%)\n"
-                f"{self.risk.summary()}"
-            )
+            self._book_exit(result)
         return "exit_flat"
+
+    def _book_exit(self, result: dict) -> None:
+        """Record a completed sale in the risk engine and the trades table."""
+        reason = result["exit_reason"]
+        result["regime"] = "trend_down"
+        # record_trade adds the full PnL, so start from the balance before entry fees.
+        self.risk.current_balance = self.engine.balance - result["pnl_usdt"]
+        self.risk.record_trade(result["pnl_usdt"])
+        if reason == "KILL_SWITCH" and not self.risk.kill_switch:   # sold slightly above the limit
+            self.risk._engage_kill_switch("Drawdown limit reached while holding")
+        if self.live:
+            self.engine.mark_booked(result["order_id"])
+        log_trade(self.db, result)
+        send_telegram(
+            f"🔴 TREND: exited to CASH [{self.mode}]\n"
+            f"BTC @ {result['exit_price']:.2f} ({'kill switch' if reason == 'KILL_SWITCH' else f'close < SMA{config.TREND_SMA_PERIOD}'})\n"
+            f"PnL: ${result['pnl_usdt']:+.4f} ({result['pnl_pct']:+.2f}%)\n"
+            f"{self.risk.summary()}"
+        )
 
     def _persist_trend_state(self, last_ts_iso: str):
         """Write long/flat state to disk so restarts don't forget an open position."""
-        holding = bool(self.paper_eng and self.paper_eng.in_trade)
-        detail = dict(self.paper_eng.position) if holding else {}
+        holding = bool(self.engine and self.engine.in_trade)
+        detail = dict(self.engine.position) if holding else {}
         # datetime isn't JSON-serialisable — stringify entered_at if present.
         if isinstance(detail.get("entered_at"), datetime):
             detail["entered_at"] = detail["entered_at"].isoformat()
         save_trend_state({
+            "mode":            self.mode,
             "position":        "long" if holding else "flat",
             "position_detail": detail,
             "last_decision_ts": last_ts_iso,
@@ -1069,12 +1142,14 @@ def main():
     parser.add_argument("--train-hmm-days",     type=int, default=730,
                         help="Days of history for HMM training (default: 730)")
     parser.add_argument("--deposit",            type=float, metavar="USDT",
-                        help="Record a paper deposit; the bot applies it at its next daily decision")
+                        help="Record money you added; the bot applies it at its next daily decision")
+    parser.add_argument("--live-check",         action="store_true",
+                        help="Read-only: compare the real account with the bot's records. Places no orders")
     args = parser.parse_args()
 
     if args.deposit is not None:
-        if args.live or config.TRADING_MODE == "live" or config.STRATEGY != "trend_filter":
-            parser.error("--deposit only supports the trend_filter strategy in paper mode")
+        if args.live or config.STRATEGY != "trend_filter":
+            parser.error("--deposit only supports the trend_filter strategy, with the mode set in .env")
         conn = sqlite3.connect(config.DB_PATH)
         try:
             ledger.add_deposit(conn, args.deposit)
@@ -1084,6 +1159,24 @@ def main():
         conn.close()
         print(f"Recorded ${args.deposit:.2f}. Waiting for the next daily decision: "
               f"${sum(a for _, a in waiting):.2f} in {len(waiting)} deposit(s)")
+        return
+
+    if args.live_check:
+        if config.TRADING_MODE != "live":
+            parser.error("--live-check needs TRADING_MODE=live in .env")
+        init_db()
+        eng = live_engine.LiveSpotEngine(build_exchange(True), sqlite3.connect(config.DB_PATH))
+        try:
+            acct = eng._account()
+        except live_engine.LiveOrderError as e:
+            raise SystemExit(f"FAILED: {e}")
+        print(f"Bot's records: ${eng.cash:.2f} cash, {eng.btc:.8f} {eng.base}\n"
+              f"Real account:  ${acct[eng.quote]['free']:.2f} free {eng.quote}, {acct[eng.base]['total']:.8f} {eng.base}\n"
+              f"Investment cap: ${config.LIVE_MAX_USDT:.2f}")
+        for problem in eng.key_problems():
+            print(f"WARNING: {problem}")
+        ok = acct[eng.quote]["free"] >= eng.cash * 0.995 and acct[eng.base]["total"] >= eng.btc * 0.995
+        print("OK: the account covers the bot's records" if ok else "MISMATCH: the account holds less than the bot's records")
         return
 
     if args.toggle_kill_switch:

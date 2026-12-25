@@ -20,6 +20,8 @@ KUCOIN_PASSPHRASE  = os.getenv("KUCOIN_PASSPHRASE", "")
 # ─── Trading ─────────────────────────────────────────────────────────────────
 TRADING_MODE      = os.getenv("TRADING_MODE", "paper")          # "paper" | "live"
 TRADING_PAIR      = os.getenv("TRADING_PAIR", "BTC/USDT")
+# Live mode keeps its own database and state files, so paper results never mix with real money.
+_LIVE             = "_live" if TRADING_MODE == "live" else ""
 BASE_CURRENCY     = os.getenv("BASE_CURRENCY", "USDT")
 STARTING_CAPITAL  = float(os.getenv("STARTING_CAPITAL", "30"))
 
@@ -68,10 +70,12 @@ TREND_POSITION_PCT    = float(os.getenv("TREND_POSITION_PCT", "0.98"))
 TREND_MAX_STALE_HOURS = float(os.getenv("TREND_MAX_STALE_HOURS", "48"))
 # Persists long/flat state across restarts so a cron-restart mid-hold doesn't
 # forget we own BTC (holds last months, not minutes — this matters here).
-TREND_STATE_FILE      = os.getenv("TREND_STATE_FILE", "ops/trend_state.json")
+TREND_STATE_FILE      = os.getenv("TREND_STATE_FILE", f"ops/trend_state{_LIVE}.json")
 # Smallest amount of idle cash worth adding to an open position (exchange minimum
 # order). Smaller deposits wait in cash until they add up to this.
 TREND_MIN_TOPUP_USDT  = float(os.getenv("TREND_MIN_TOPUP_USDT", "5"))
+# Most USDT the live trend filter may hold in BTC. 0 = real orders locked.
+LIVE_MAX_USDT         = float(os.getenv("LIVE_MAX_USDT", "0"))
 
 DATA_UPDATE_INTERVAL  = int(os.getenv("DATA_UPDATE_INTERVAL", "60"))   # seconds
 MIN_CANDLES_REQUIRED  = int(os.getenv("MIN_CANDLES_REQUIRED", "100"))
@@ -113,7 +117,7 @@ SENTIMENT_FEEDS = [
 SENTIMENT_CACHE_SECONDS = int(os.getenv("SENTIMENT_CACHE_SECONDS", "300"))  # 5 min
 
 # ─── Database & Logging ───────────────────────────────────────────────────────
-DB_PATH            = os.getenv("DB_PATH", "data/trading.db")
+DB_PATH            = os.getenv("DB_PATH", f"data/trading{_LIVE}.db")
 LOG_LEVEL          = os.getenv("LOG_LEVEL", "INFO")
 LOG_RETENTION_DAYS = int(os.getenv("LOG_RETENTION_DAYS", "90"))
 LOG_DIR            = "logs"
@@ -129,7 +133,7 @@ RECONNECT_BACKOFF_BASE = float(os.getenv("RECONNECT_BACKOFF_BASE", "2.0"))   # s
 RECONNECT_BACKOFF_MAX  = float(os.getenv("RECONNECT_BACKOFF_MAX", "120.0"))  # 2 min cap
 
 # ─── Kill switch file (manual override) ──────────────────────────────────────
-KILL_SWITCH_FILE = "ops/kill_switch.json"
+KILL_SWITCH_FILE = f"ops/kill_switch{_LIVE}.json"
 
 # ─── Log management ───────────────────────────────────────────────────────────
 # Optional email delivery for compressed logs (uses Gmail SMTP with app password)
