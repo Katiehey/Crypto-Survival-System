@@ -188,7 +188,9 @@ The bot applies it at its next daily decision. In cash, it waits for the next en
 long, it buys more once idle cash reaches `TREND_MIN_TOPUP_USDT` (default 5). Deposits never count as
 profit: drawdown % and the kill switch are unaffected. At each daily decision
 the kill switch compares the account, including open gains and losses, with its highest value; on a breach
-it sells to cash and stops. Resume with `python bot.py --toggle-kill-switch`, then restart. Restart the bot and the dashboard after
+it sells to cash and stops. It restarts by itself, every time, on a fresh buy signal (a close below the
+150-day average, then one above), measuring the next drawdown from the balance at restart. A kill switch
+engaged by hand never restarts itself. Restart the bot and the dashboard after
 upgrading to this version. Tests: `python test_deposits.py`
 
 ---

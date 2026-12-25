@@ -4,7 +4,7 @@ test_deposits.py — Deposits, fees and kill switch, checked against the real bo
 Usage: python test_deposits.py [--baseline bot_original.py] [--prices daily.csv]
 Runs in a temp folder. Never reads .env, the network, Telegram or the real database.
 """
-import argparse, importlib.util, os, random, sqlite3, subprocess, sys, tempfile
+import argparse, importlib.util, os, random, sqlite3, subprocess, sys, tempfile, traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -194,7 +194,7 @@ def test_fees_charged_once_with_or_without_restart():
     for x, y in zip(*ends): close(x, y, 1e-4)
 
 
-CRASH = UP + [400., 170., 170., 170., 50., 50.]      # 170 is far above the average: the filter keeps holding
+CRASH = UP + [400., 170., 170., 170., 170., 50., 120., 125., 500., 200., 200., 50., 130.]      # 170 is far above the average: the filter keeps holding
 
 
 def test_kill_switch_sells_while_holding():
@@ -206,10 +206,71 @@ def test_kill_switch_sells_while_holding():
     cash = b.paper_eng.balance; day(b, CRASH, N + 13); assert not b.paper_eng.in_trade and b.paper_eng.balance == cash
     b = start(); assert b.risk.kill_switch and not b.paper_eng.in_trade
     deposit(10); day(b, CRASH, N + 13); assert ledger.pending(b.db)              # waits while stopped
-    # Reset: trading resumes and does not trip again at once
+    # Manual reset still works, and does not trip again at once
     sys.argv = ["bot.py", "--toggle-kill-switch"]; bot.main(); b = start()
-    day(b, CRASH, N + 13); assert b.paper_eng.in_trade
-    day(b, CRASH, N + 14); assert b.paper_eng.in_trade and not b.risk.kill_switch
+    day(b, CRASH, N + 14); assert b.paper_eng.in_trade
+    day(b, CRASH, N + 15); assert b.paper_eng.in_trade and not b.risk.kill_switch
+
+
+def test_auto_restart_every_time():
+    b = fresh(); msgs = []; seen = []
+    for i in range(10, len(CRASH) - N):
+        if i == 14: deposit(10)
+        b.db.close(); b = start(); bot.send_telegram = lambda m, *a: msgs.append(m)   # restart daily
+        day(b, CRASH, N + i); seen.append((b.paper_eng.in_trade, b.risk.kill_switch))
+        if i == 17: close(b.risk.peak_balance, b.paper_eng.balance, .1); assert not ledger.pending(b.db)
+    H, S, OK = (True, False), (False, True), None
+    # 110 buy, 400, 170 stop, 170 wait x3, 50 below, 120 restart, 125, 500, 200 stop AGAIN, wait, 50 below, 130 restart
+    assert seen == [H, H, S, S, S, S, S, H, H, H, S, S, S, H], seen
+    assert sum("KILL SWITCH" in m for m in msgs) == 2 and sum("trading again" in m for m in msgs) == 2
+
+
+def test_manual_stop_never_restarts():
+    b = fresh(); b.risk._engage_kill_switch("Manual activation via CLI")
+    for restart in (False, True):
+        if restart: b = start()
+        for i in (16, 17): day(b, CRASH, N + i)
+        assert b.risk.kill_switch and not b.paper_eng.in_trade
+
+
+def test_crash_during_the_sale():
+    for at in ("log_trade", "_persist_trend_state"):        # before / after the sale is booked
+        b = fresh(); day(b, CRASH, N + 10); day(b, CRASH, N + 11)
+        boom = lambda *a: (_ for _ in ()).throw(RuntimeError("crash")); keep = bot.log_trade
+        if at == "log_trade": bot.log_trade = boom
+        else: b._persist_trend_state = boom
+        try: day(b, CRASH, N + 12); raise AssertionError("no crash")
+        except RuntimeError: pass
+        bot.log_trade = keep; b.db.close(); b = start(); day(b, CRASH, N + 12)
+        assert not b.paper_eng.in_trade and b.risk.kill_switch, at
+        assert b.db.execute("SELECT COUNT(*) FROM trades").fetchone()[0] == 1, at
+        for i in range(13, 18): day(b, CRASH, N + i)
+        assert b.paper_eng.in_trade and not b.risk.kill_switch, at
+
+
+def test_auto_restart_on_real_prices():
+    """A tight 20% limit forces many stops; positions must match separately written rules."""
+    if not opts.prices: return "skipped, needs --prices"
+    c = pd.read_csv(opts.prices)["close"].dropna().values; config.MAX_DRAWDOWN_KILL_SWITCH = .20
+    rng = random.Random(3); b = fresh(); cash, btc, peak, stopped, below, stops, agree = 30., 0., 30., False, False, 0, 0
+    days = range(N + 5, len(c))
+    for i in days:
+        px, long = c[i], c[i] > c[i - N + 1:i + 1].mean()
+        if rng.random() < .02: b.db.close(); b = start()
+        day(b, c, i)
+        eq = cash + btc * px; peak = max(peak, eq)
+        if btc and (not long or eq <= peak * .8):
+            cash += btc * px * .9995 * .999; btc = 0.
+            if cash <= peak * .8: stopped, below, stops = True, not long, stops + 1
+        elif not btc:
+            below |= not long
+            if long and (not stopped or below):
+                if stopped: stopped, peak = False, cash
+                btc = cash * .98 / (px * 1.0005); cash *= 1 - .98 * 1.001
+        agree += (bool(btc), stopped) == (b.paper_eng.in_trade, b.risk.kill_switch)
+    config.MAX_DRAWDOWN_KILL_SWITCH = .55
+    assert agree == len(days) and stops >= 3, (agree, len(days), stops)
+    return f"{stops} stops and restarts, all {agree} days match"
 
 
 def test_kill_switch_leaves_normal_drops_alone():
@@ -222,15 +283,17 @@ def test_kill_switch_leaves_normal_drops_alone():
 
 if __name__ == "__main__":
     tests = {k: v for k, v in globals().items() if k.startswith("test_")}
-    if opts.only:                                           # one test per process: config is global
-        print("PASS", opts.only, tests[opts.only]() or ""); sys.exit()
-    def spawn(name):
+    if opts.only:
+        failed = 0
+        for name in opts.only.split(","):
+            try: print("PASS", name, tests[name]() or "")
+            except Exception: failed += 1; print("FAIL", name); traceback.print_exc(file=sys.stdout)
+        sys.exit(failed)
+    slow = ["test_no_deposits_same_trades_as_original", "test_long_run_matches_independent_sim", "test_auto_restart_on_real_prices"]
+    def spawn(group):                                       # own process each: config is global
         extra = [x for k in ("baseline", "prices") if getattr(opts, k) for x in (f"--{k}", str(getattr(opts, k)))]
-        return name, subprocess.run([sys.executable, str(ROOT / "test_deposits.py"), "--only", name, *extra],
-                                    capture_output=True, text=True)
-    failed = 0
+        return subprocess.run([sys.executable, str(ROOT / "test_deposits.py"), "--only", group, *extra], capture_output=True, text=True)
     with ThreadPoolExecutor(3) as pool:
-        for name, r in pool.map(spawn, sorted(tests, key=lambda n: n not in ("test_no_deposits_same_trades_as_original", "test_long_run_matches_independent_sim"))):
-            failed += r.returncode != 0
-            print(r.stdout.strip().splitlines()[-1] if r.returncode == 0 else f"FAIL {name}\n{r.stderr[-1500:]}")
-    sys.exit(failed)
+        runs = list(pool.map(spawn, [*slow, ",".join(t for t in tests if t not in slow)]))
+    for r in runs: print("\n".join(l for l in r.stdout.splitlines() if r.returncode or l.startswith("PASS")), r.stderr[-1500:] if r.returncode else "")
+    sys.exit(any(r.returncode for r in runs))

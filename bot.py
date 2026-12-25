@@ -617,6 +617,12 @@ class TradingBot:
             if ts.get("peak_equity"):
                 # Closed trades cannot show a peak reached while holding.
                 self.risk.peak_balance = ts["peak_equity"] * ledger.peak_scale_since(self.db, ts["updated_at"])
+            # After a drawdown stop: has BTC closed below its average since? (see _tick_trend_filter)
+            self._stop_saw_below = ts.get("stop_saw_below", False)
+            entered = (ts.get("position_detail") or {}).get("entered_at")
+            if entered and self.db.execute("SELECT 1 FROM trades WHERE entered_at = ?", (entered,)).fetchone():
+                logger.warning("[TREND] Position was already sold before the last shutdown — restoring FLAT")
+                ts["position"] = "flat"
             if ts.get("position") == "long" and self.paper_eng:
                 self.paper_eng.in_trade = True
                 self.paper_eng.position = ts.get("position_detail", {})
@@ -716,8 +722,8 @@ class TradingBot:
         symbol = config.TRADING_PAIR
         period = config.TREND_SMA_PERIOD
 
-        if self.risk.kill_switch:
-            logger.debug("[TREND] Kill switch engaged — no action")
+        if self.risk.kill_switch and not self.risk.stopped_by_drawdown():
+            logger.debug("[TREND] Kill switch engaged manually — no action")
             return
 
         # Need period closed candles + the current forming one + headroom.
@@ -755,9 +761,24 @@ class TradingBot:
 
         want_long = close > sma
         holding = bool(self.paper_eng and self.paper_eng.in_trade)
-        breached = False
+        if self.risk.kill_switch and not holding:
+            # Automatic stop: restart on a FRESH buy signal (a close below the average, then
+            # one above). Without the close below, it would rebuy the day after selling.
+            self._stop_saw_below = self._stop_saw_below or not want_long
+            if not (want_long and self._stop_saw_below):
+                logger.info(f"[TREND] Stopped by drawdown, waiting for a fresh buy signal | "
+                            f"close={close:.2f} SMA{period}={sma:.2f}")
+                self._trend_last_ts = last_ts_iso
+                self._persist_trend_state(last_ts_iso)
+                self._log_trend_decision(close, sma, want_long, "stopped")
+                return
+            self.risk.disengage_kill_switch()          # also resets the saved peak
+            self.risk.peak_balance = self.paper_eng.balance
+            send_telegram("🔄 Kill switch reset: fresh buy signal, trading again [PAPER]")
+
+        breached = self.risk.kill_switch               # stopped but still holding: finish the sale
         if holding:
-            breached = self.risk.mark_to_market(self.paper_eng.balance, self.paper_eng.equity(close))
+            breached |= self.risk.mark_to_market(self.paper_eng.balance, self.paper_eng.equity(close))
         elif self.paper_eng:
             self.risk.update_balance(self.paper_eng.balance)
 
@@ -774,10 +795,14 @@ class TradingBot:
             action = self._trend_exit(close, last_ts, reason="KILL_SWITCH")
             if not self.risk.kill_switch:      # exit costs only add to the drawdown; belt and braces
                 self.risk._engage_kill_switch("Drawdown limit reached while holding")
-            want_long = False
         if holding and self.risk.kill_switch:
+            self._stop_saw_below = bool(close <= sma)
             send_telegram(f"🛑 KILL SWITCH: sold to cash and stopped [PAPER]\n{self.risk.summary()}\n"
-                          f"Resume: python bot.py --toggle-kill-switch, then restart the bot")
+                          f"Restarts by itself at the next fresh buy signal")
+            self._trend_last_ts = last_ts_iso
+            self._persist_trend_state(last_ts_iso)
+            self._log_trend_decision(close, sma, close > sma, action)
+            return                                      # queued deposits wait for the restart
         # After any exit (never buy just to sell), before any entry (so it is included).
         self._apply_deposits(close)
         if want_long and not holding:
@@ -866,6 +891,7 @@ class TradingBot:
             "last_decision_ts": last_ts_iso,
             "balance":         round(self.risk.current_balance, 4),
             "peak_equity":     self.risk.peak_balance,
+            "stop_saw_below":  self._stop_saw_below,
             "updated_at":      datetime.now(timezone.utc).isoformat(),
         })
 

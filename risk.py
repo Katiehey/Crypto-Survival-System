@@ -34,6 +34,7 @@ class RiskEngine:
         self.consecutive_losses  = 0
         self.trades_today        = 0
         self.last_loss_time: datetime | None = None
+        self.kill_reason         = ""
         self.kill_switch         = self._load_kill_switch()
 
     # ─── State snapshot for agents ───────────────────────────────────────────
@@ -142,6 +143,7 @@ class RiskEngine:
 
     def _engage_kill_switch(self, reason: str):
         self.kill_switch = True
+        self.kill_reason = reason
         Path(config.KILL_SWITCH_FILE).parent.mkdir(parents=True, exist_ok=True)
         with open(config.KILL_SWITCH_FILE, "w") as f:
             json.dump({
@@ -151,14 +153,18 @@ class RiskEngine:
             }, f, indent=2)
         logger.critical(f"KILL SWITCH ENGAGED: {reason}")
 
+    def stopped_by_drawdown(self) -> bool:
+        """True for an automatic stop, which may restart itself. A manual stop may not."""
+        return self.kill_switch and self.kill_reason.startswith("Drawdown")
+
     def disengage_kill_switch(self):
-        """Manual reset — called from ops or toggle script."""
+        """Resume trading — from the toggle script, or the trend filter's automatic restart."""
         self._reset_peak_after_drawdown_stop()
         self.kill_switch = False
         if os.path.exists(config.KILL_SWITCH_FILE):
             with open(config.KILL_SWITCH_FILE, "w") as f:
-                json.dump({"active": False, "reason": "manually reset"}, f)
-        logger.warning("Kill switch disengaged manually")
+                json.dump({"active": False, "reason": "reset"}, f)
+        logger.warning("Kill switch disengaged")
 
     def _reset_peak_after_drawdown_stop(self):
         """Measure drawdown afresh after a drawdown stop, or the next trade would trip it again."""
@@ -178,6 +184,7 @@ class RiskEngine:
             if os.path.exists(config.KILL_SWITCH_FILE):
                 with open(config.KILL_SWITCH_FILE) as f:
                     data = json.load(f)
+                self.kill_reason = data.get("reason", "")
                 return data.get("active", False)
         except Exception:
             pass
