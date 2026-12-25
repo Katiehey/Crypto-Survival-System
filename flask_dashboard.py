@@ -26,6 +26,7 @@ import psutil
 from flask import Flask, jsonify, request, Response
 
 import config
+import ledger
 from strategy import RegimeDetector
 
 app = Flask(__name__)
@@ -262,22 +263,20 @@ def fetch_data() -> dict[str, Any]:
             all_pnl   = pd.read_sql("SELECT pnl_usdt FROM trades ORDER BY id ASC", conn)
             total_count = pd.read_sql("SELECT COUNT(*) as cnt FROM trades", conn)
             trades    = pd.read_sql("SELECT * FROM trades ORDER BY id DESC LIMIT 100", conn)
+            acct      = ledger.replay(conn, config.STARTING_CAPITAL)
             conn.close()
 
-            if not all_pnl.empty:
-                # Seed the series with STARTING_CAPITAL: without it the equity curve
-                # begins AFTER the first trade, so a first losing trade sets the peak
-                # to the already-reduced balance and drawdown reads 0.00% forever.
-                curve              = config.STARTING_CAPITAL + all_pnl["pnl_usdt"].cumsum()
-                equity             = pd.concat([pd.Series([float(config.STARTING_CAPITAL)]), curve],
-                                               ignore_index=True)
+            if not all_pnl.empty or acct["deposited"]:
+                # Same replay the bot uses: starts from STARTING_CAPITAL (so a first
+                # losing trade still shows a drawdown) and treats deposits as new
+                # money, not profit.
                 # Don't clobber the bot's own balance. Under trend_filter the bot
                 # persists its live figure (which includes the open position's entry
                 # fee); re-deriving it from closed trades alone drops that fee and
                 # leaves equity - unrealised != cash on screen.
                 if not d.get("_balance_from_bot"):
-                    d["balance"]   = float(equity.iloc[-1])
-                d["peak"]          = float(equity.max())
+                    d["balance"]   = acct["balance"]
+                d["peak"]          = acct["peak_balance"]
                 d["drawdown_pct"]  = max(0.0, (d["peak"] - d["balance"]) / d["peak"] * 100)
                 d["total_trades"]  = int(total_count["cnt"].iloc[0])
 

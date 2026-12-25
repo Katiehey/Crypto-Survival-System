@@ -178,6 +178,19 @@ python flask_dashboard.py
 
 ---
 
+## Deposits (paper)
+
+```bash
+python bot.py --deposit 10   # safe to run while the bot is running
+```
+
+The bot applies it at its next daily decision. In cash, it waits for the next entry; already
+long, it buys more once idle cash reaches `TREND_MIN_TOPUP_USDT` (default 5). Deposits never count as
+profit: drawdown % and the kill switch are unaffected. Restart the bot and the dashboard after
+upgrading to this version. Tests: `python test_deposits.py`
+
+---
+
 ## Deployment (Oracle Cloud)
 
 The bot runs persistently on an Oracle Cloud free-tier VM with two tmux windows:

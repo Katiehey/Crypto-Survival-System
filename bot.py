@@ -37,6 +37,7 @@ import pandas as pd
 import requests
 
 import config
+import ledger
 from agents import ConsensusEngine
 from risk import RiskEngine
 from strategy import RegimeDetector, TradingStrategy
@@ -103,31 +104,19 @@ def init_db(db_path: str = config.DB_PATH):
             action_taken TEXT
         )
     """)
+    ledger.init_table(conn)
     conn.commit()
     conn.close()
     logger.info(f"Database ready: {db_path}")
 
 
 def load_persisted_state(db: sqlite3.Connection) -> dict:
-    """Reconstruct RiskEngine state from closed trade history on restart."""
+    """Reconstruct RiskEngine state from closed trades and deposits on restart."""
     try:
-        rows = db.execute(
-            "SELECT pnl_usdt, timestamp FROM trades ORDER BY timestamp ASC"
-        ).fetchall()
-        if not rows:
+        n_trades = db.execute("SELECT COUNT(*) FROM trades").fetchone()[0]
+        acct = ledger.replay(db, config.STARTING_CAPITAL)
+        if not n_trades and not acct["deposited"]:
             return {"restored": False}
-
-        balance = config.STARTING_CAPITAL
-        peak    = config.STARTING_CAPITAL
-        for pnl, _ in rows:
-            if pnl is not None:
-                balance += pnl
-                peak     = max(peak, balance)
-
-        daily_start = db.execute(
-            "SELECT COALESCE(SUM(pnl_usdt), 0) FROM trades WHERE date(timestamp) < date('now')"
-        ).fetchone()[0]
-        daily_start_balance = config.STARTING_CAPITAL + daily_start
 
         trades_today = db.execute(
             "SELECT COUNT(*) FROM trades WHERE date(timestamp) = date('now')"
@@ -145,10 +134,10 @@ def load_persisted_state(db: sqlite3.Connection) -> dict:
 
         return {
             "restored":           True,
-            "n_trades":           len(rows),
-            "balance":            balance,
-            "peak_balance":       peak,
-            "daily_start_balance": daily_start_balance,
+            "n_trades":           n_trades,
+            "balance":            acct["balance"],
+            "peak_balance":       acct["peak_balance"],
+            "daily_start_balance": acct["daily_start_balance"],
             "trades_today":       trades_today,
             "consecutive_losses": consecutive_losses,
         }
@@ -483,6 +472,26 @@ class PaperTradingEngine:
         )
         return self.position
 
+    def add(self, price: float, size_usdt: float) -> None:
+        """Buy more of an open long. The blended entry keeps total BTC, and so PnL, exact."""
+        pos      = self.position
+        actual   = price * (1 + self.SLIPPAGE)
+        fee_cost = size_usdt * self.FEE
+        btc      = pos["size_usdt"] / pos["entry_price"] + size_usdt / actual
+        pos["size_usdt"]  += size_usdt
+        pos["entry_price"] = pos["size_usdt"] / btc
+        pos["fee_paid"]   += fee_cost
+        self.balance      -= fee_cost
+        logger.info(f"[PAPER] ADD: price={actual:.2f}, size=${size_usdt:.2f}, "
+                    f"blended entry={pos['entry_price']:.2f}")
+
+    def equity(self, price: float) -> float:
+        """Balance plus unrealised PnL of an open long."""
+        if not self.in_trade:
+            return self.balance
+        pos = self.position
+        return self.balance + (price / pos["entry_price"] - 1) * pos["size_usdt"]
+
     def check_exit(self, high: float, low: float) -> dict | None:
         """Check if current candle hits SL or TP. Returns trade result or None."""
         if not self.in_trade:
@@ -740,7 +749,10 @@ class TradingBot:
 
         want_long = close > sma
         holding = bool(self.paper_eng and self.paper_eng.in_trade)
-        if self.paper_eng:
+        if holding:
+            # Book balance ignores the unrealised loss, so it must not raise the peak.
+            self.risk.current_balance = self.paper_eng.balance
+        elif self.paper_eng:
             self.risk.update_balance(self.paper_eng.balance)
 
         logger.info(
@@ -749,16 +761,51 @@ class TradingBot:
         )
 
         action = "hold"
+        if not want_long and holding:
+            action = self._trend_exit(close, last_ts)
+        # After any exit (never buy just to sell), before any entry (so it is included).
+        self._apply_deposits(close)
         if want_long and not holding:
             action = self._trend_enter(close, last_ts)
-        elif not want_long and holding:
-            action = self._trend_exit(close, last_ts)
+        elif want_long and holding and self._trend_top_up(close):
+            action = "top_up"
 
         # Record that this candle has been processed (persist even on 'hold' so we
         # don't re-evaluate the same candle every 60s after a restart).
         self._trend_last_ts = last_ts_iso
         self._persist_trend_state(last_ts_iso)
         self._log_trend_decision(close, sma, want_long, action)
+
+    def _apply_deposits(self, price: float) -> None:
+        """Move queued deposits into the paper balance."""
+        items = ledger.pending(self.db) if self.paper_eng else []
+        if not items:
+            return
+        total, equity = sum(amount for _, amount in items), self.paper_eng.equity(price)
+        # Commit first: after a crash the restart rebuilds the balance from the ledger,
+        # so a deposit is never lost or counted twice.
+        ledger.mark_applied(self.db, items, equity)
+        self.risk.current_balance = self.paper_eng.balance
+        self.risk.apply_deposit(total, equity)
+        self.paper_eng.balance += total
+        logger.info(f"[TREND] Deposit applied: ${total:.2f} | {self.risk.summary()}")
+        send_telegram(f"💵 Deposit added [PAPER]: ${total:.2f}\n"
+                      f"Balance=${self.risk.current_balance:.2f}")
+
+    def _trend_top_up(self, price: float) -> bool:
+        """Invest idle cash into the open position.
+
+        Sized from idle cash, not from the deposit, so small deposits accumulate and
+        a crash between deposit and purchase corrects itself on the next decision.
+        """
+        size = round(self.paper_eng.balance * config.TREND_POSITION_PCT
+                     - self.paper_eng.position["size_usdt"], 2)
+        if size < config.TREND_MIN_TOPUP_USDT:
+            return False
+        self.paper_eng.add(price, size)
+        self.risk.current_balance = self.paper_eng.balance
+        send_telegram(f"🟢 TREND: added to LONG [PAPER]\nBTC @ {price:.2f} | Size=${size:.2f}")
+        return True
 
     def _trend_enter(self, price: float, candle_ts) -> str:
         """Go all-in long. Reuses the paper engine's slippage+fee accounting."""
@@ -977,7 +1024,23 @@ def main():
                         help="Train HMM regime detector on historical data, save to ops/hmm_model.pkl")
     parser.add_argument("--train-hmm-days",     type=int, default=730,
                         help="Days of history for HMM training (default: 730)")
+    parser.add_argument("--deposit",            type=float, metavar="USDT",
+                        help="Record a paper deposit; the bot applies it at its next daily decision")
     args = parser.parse_args()
+
+    if args.deposit is not None:
+        if args.live or config.TRADING_MODE == "live" or config.STRATEGY != "trend_filter":
+            parser.error("--deposit only supports the trend_filter strategy in paper mode")
+        conn = sqlite3.connect(config.DB_PATH)
+        try:
+            ledger.add_deposit(conn, args.deposit)
+        except ValueError as e:
+            parser.error(str(e))
+        waiting = ledger.pending(conn)
+        conn.close()
+        print(f"Recorded ${args.deposit:.2f}. Waiting for the next daily decision: "
+              f"${sum(a for _, a in waiting):.2f} in {len(waiting)} deposit(s)")
+        return
 
     if args.toggle_kill_switch:
         risk = RiskEngine()

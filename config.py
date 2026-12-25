@@ -69,6 +69,9 @@ TREND_MAX_STALE_HOURS = float(os.getenv("TREND_MAX_STALE_HOURS", "48"))
 # Persists long/flat state across restarts so a cron-restart mid-hold doesn't
 # forget we own BTC (holds last months, not minutes — this matters here).
 TREND_STATE_FILE      = os.getenv("TREND_STATE_FILE", "ops/trend_state.json")
+# Smallest amount of idle cash worth adding to an open position (exchange minimum
+# order). Smaller deposits wait in cash until they add up to this.
+TREND_MIN_TOPUP_USDT  = float(os.getenv("TREND_MIN_TOPUP_USDT", "5"))
 
 DATA_UPDATE_INTERVAL  = int(os.getenv("DATA_UPDATE_INTERVAL", "60"))   # seconds
 MIN_CANDLES_REQUIRED  = int(os.getenv("MIN_CANDLES_REQUIRED", "100"))

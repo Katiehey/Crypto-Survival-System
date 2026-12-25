@@ -113,6 +113,16 @@ class RiskEngine:
         self.current_balance = new_balance
         self.peak_balance    = max(self.peak_balance, new_balance)
 
+    def apply_deposit(self, amount: float, equity_before: float):
+        """Add new money without changing the drawdown percentage or today's PnL.
+
+        equity_before must include unrealised PnL: scaling by book balance while
+        holding a losing position would hide part of the loss from the kill switch.
+        """
+        self.peak_balance        *= (equity_before + amount) / equity_before
+        self.current_balance     += amount
+        self.daily_start_balance += amount
+
     # ─── Kill switch ──────────────────────────────────────────────────────────
 
     def _engage_kill_switch(self, reason: str):
