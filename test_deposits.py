@@ -1,5 +1,5 @@
 """
-test_deposits.py — Deposit handling, checked against the real bot loop.
+test_deposits.py — Deposits, fees and kill switch, checked against the real bot loop.
 
 Usage: python test_deposits.py [--baseline bot_original.py] [--prices daily.csv]
 Runs in a temp folder. Never reads .env, the network, Telegram or the real database.
@@ -37,7 +37,7 @@ def fresh(mod=bot):
 def start(mod=bot):
     mod.send_telegram = lambda *a, **k: None
     mod.build_exchange = lambda live: None
-    b = mod.TradingBot(); b.db.execute("PRAGMA synchronous=OFF")   # skip disk flushes, same logic
+    b = mod.TradingBot(); b.db.execute("PRAGMA synchronous=OFF"); b.db.execute("PRAGMA journal_mode=MEMORY")   # skip disk flushes
     return b
 
 
@@ -106,6 +106,7 @@ def test_crash_after_ledger_commit():
     except RuntimeError: pass
     b = start(); day(b, p, N + 11)
     assert 9.6 < b.paper_eng.position["size_usdt"] - 29.4 < 9.9; close(b.paper_eng.balance, 40, .05)
+    close(b.risk.peak_balance / b.paper_eng.equity(120), 1, .001)          # peak was scaled despite the crash
 
 
 def test_bad_amounts_and_cli():
@@ -164,7 +165,8 @@ def test_long_run_matches_independent_sim():
     return f"paid in ${paid:.0f}, bot ${got:.0f}, independent sim ${want:.0f}"
 
 
-def test_no_deposits_same_as_original():
+def test_no_deposits_same_trades_as_original():
+    """The fixes may change fees, never decisions."""
     if not (opts.baseline and opts.prices): return "skipped, needs --baseline and --prices"
     sp = importlib.util.spec_from_file_location("bot_original", opts.baseline); old = importlib.util.module_from_spec(sp); sp.loader.exec_module(old)
     old.logger.setLevel("ERROR"); c = pd.read_csv(opts.prices)["close"].dropna().values
@@ -172,11 +174,50 @@ def test_no_deposits_same_as_original():
         b, out, rng = fresh(mod), [], random.Random(2)
         for i in range(N + 5, len(c)):
             if rng.random() < .02: b.db.close(); b = start(mod)
-            day(b, c, i, mod); out.append((b.paper_eng.in_trade, b.paper_eng.balance, b.risk.peak_balance, b.risk.kill_switch))
-        return out
-    a, z = run(old), run(bot)
-    assert all(x[0] == y[0] and x[3] == y[3] and abs(x[1] - y[1]) < 1e-9 and abs(x[2] - y[2]) < 1e-9 for x, y in zip(a, z))
-    return f"{len(a)} days identical"
+            day(b, c, i, mod); out.append((b.paper_eng.in_trade, b.risk.kill_switch))
+        return out, b
+    (a, ob), (z, nb) = run(old), run(bot)
+    assert a == z
+    booked = 30 + nb.db.execute("SELECT SUM(pnl_usdt) FROM trades").fetchone()[0]
+    close(nb.paper_eng.balance, booked, .01)
+    return f"{len(a)} days, same positions; final ${ob.paper_eng.balance:.2f} -> ${nb.paper_eng.balance:.2f}"
+
+
+def test_fees_charged_once_with_or_without_restart():
+    p = UP + [110., 50.]; ends = []
+    for restart in (False, True):
+        b = fresh(); day(b, p, N + 10); day(b, p, N + 11)
+        if restart: b.db.close(); b = start()
+        held = b.paper_eng.balance; day(b, p, N + 12); ends.append((held, b.paper_eng.balance, b.risk.current_balance))
+        close(b.paper_eng.balance, 30 + b.db.execute("SELECT pnl_usdt FROM trades").fetchone()[0], 1e-4)
+        close(b.risk.current_balance, b.paper_eng.balance, 1e-4)
+    for x, y in zip(*ends): close(x, y, 1e-4)
+
+
+CRASH = UP + [400., 170., 170., 170., 50., 50.]      # 170 is far above the average: the filter keeps holding
+
+
+def test_kill_switch_sells_while_holding():
+    b = fresh(); msgs = []; bot.send_telegram = lambda m, *a: msgs.append(m)
+    day(b, CRASH, N + 10); day(b, CRASH, N + 11); assert b.paper_eng.in_trade and not b.risk.kill_switch
+    b.db.close(); b = start(); bot.send_telegram = lambda m, *a: msgs.append(m)   # peak survives a restart
+    day(b, CRASH, N + 12)
+    assert b.risk.kill_switch and not b.paper_eng.in_trade and any("KILL SWITCH" in m for m in msgs)
+    cash = b.paper_eng.balance; day(b, CRASH, N + 13); assert not b.paper_eng.in_trade and b.paper_eng.balance == cash
+    b = start(); assert b.risk.kill_switch and not b.paper_eng.in_trade
+    deposit(10); day(b, CRASH, N + 13); assert ledger.pending(b.db)              # waits while stopped
+    # Reset: trading resumes and does not trip again at once
+    sys.argv = ["bot.py", "--toggle-kill-switch"]; bot.main(); b = start()
+    day(b, CRASH, N + 13); assert b.paper_eng.in_trade
+    day(b, CRASH, N + 14); assert b.paper_eng.in_trade and not b.risk.kill_switch
+
+
+def test_kill_switch_leaves_normal_drops_alone():
+    b = fresh(); p = UP + [400., 200.]                                           # -50% from the top
+    for i in (10, 11, 12): day(b, p, N + i)
+    assert b.paper_eng.in_trade and not b.risk.kill_switch and .45 < b.risk.drawdown() < .55
+    import flask_dashboard as fd                                                 # dashboard shows the same peak
+    st = __import__("json").load(open(config.TREND_STATE_FILE)); close(st["peak_equity"], b.risk.peak_balance)
 
 
 if __name__ == "__main__":
@@ -189,7 +230,7 @@ if __name__ == "__main__":
                                     capture_output=True, text=True)
     failed = 0
     with ThreadPoolExecutor(3) as pool:
-        for name, r in pool.map(spawn, sorted(tests, key=lambda n: n not in ("test_no_deposits_same_as_original", "test_long_run_matches_independent_sim"))):
+        for name, r in pool.map(spawn, sorted(tests, key=lambda n: n not in ("test_no_deposits_same_trades_as_original", "test_long_run_matches_independent_sim"))):
             failed += r.returncode != 0
             print(r.stdout.strip().splitlines()[-1] if r.returncode == 0 else f"FAIL {name}\n{r.stderr[-1500:]}")
     sys.exit(failed)

@@ -53,6 +53,15 @@ def mark_applied(conn: sqlite3.Connection, items: list[tuple[int, float]], equit
             equity += amount
 
 
+def peak_scale_since(conn: sqlite3.Connection, ts: str) -> float:
+    """Peak scaling owed for deposits applied after `ts` (a crash before the state was saved)."""
+    scale = 1.0
+    for amount, equity in conn.execute(
+            "SELECT amount_usdt, equity_before FROM deposits WHERE applied_at > ?", (ts,)):
+        scale *= (equity + amount) / equity
+    return scale
+
+
 def replay(conn: sqlite3.Connection, start: float) -> dict:
     """Rebuild balance, peak and today's starting balance from trades and applied deposits."""
     events = [(ts, "trade", pnl, None) for ts, pnl in

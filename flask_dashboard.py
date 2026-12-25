@@ -210,6 +210,7 @@ def fetch_data() -> dict[str, Any]:
                 st = json.loads(Path(config.TREND_STATE_FILE).read_text()) \
                     if Path(config.TREND_STATE_FILE).exists() else {}
                 d["trend_position"] = st.get("position", "unknown")
+                d["_peak_equity"]   = st.get("peak_equity")
 
                 # Mark the OPEN position to market. The trades table only holds
                 # completed round trips, so while this strategy holds (months at a
@@ -266,7 +267,7 @@ def fetch_data() -> dict[str, Any]:
             acct      = ledger.replay(conn, config.STARTING_CAPITAL)
             conn.close()
 
-            if not all_pnl.empty or acct["deposited"]:
+            if not all_pnl.empty or acct["deposited"] or d.get("_peak_equity"):
                 # Same replay the bot uses: starts from STARTING_CAPITAL (so a first
                 # losing trade still shows a drawdown) and treats deposits as new
                 # money, not profit.
@@ -276,8 +277,10 @@ def fetch_data() -> dict[str, Any]:
                 # leaves equity - unrealised != cash on screen.
                 if not d.get("_balance_from_bot"):
                     d["balance"]   = acct["balance"]
-                d["peak"]          = acct["peak_balance"]
-                d["drawdown_pct"]  = max(0.0, (d["peak"] - d["balance"]) / d["peak"] * 100)
+                # Same basis as the kill switch: equity against its own peak.
+                now_eq             = d["equity"] if d.get("_balance_from_bot") else d["balance"]
+                d["peak"]          = max(d.get("_peak_equity") or acct["peak_balance"], now_eq)
+                d["drawdown_pct"]  = max(0.0, (d["peak"] - now_eq) / d["peak"] * 100)
                 d["total_trades"]  = int(total_count["cnt"].iloc[0])
 
             if not trades.empty:

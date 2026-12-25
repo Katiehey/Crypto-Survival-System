@@ -28,6 +28,7 @@ class RiskEngine:
         bal = starting_balance or config.STARTING_CAPITAL
         self.peak_balance        = bal
         self.current_balance     = bal
+        self.open_pnl            = 0.0   # unrealised PnL of an open position (trend_filter)
         self.daily_start_balance = bal
         self._daily_date         = date.today()
         self.consecutive_losses  = 0
@@ -77,6 +78,7 @@ class RiskEngine:
     def record_trade(self, pnl_usdt: float):
         """Call after every closed trade with the net PnL (positive = profit)."""
         self.current_balance += pnl_usdt
+        self.open_pnl         = 0.0
         self.peak_balance     = max(self.peak_balance, self.current_balance)
         self.trades_today    += 1
 
@@ -89,11 +91,24 @@ class RiskEngine:
             logger.info(f"Win recorded:  ${pnl_usdt:.2f} | balance=${self.current_balance:.2f}")
 
         # Auto-trigger kill switch on excessive drawdown
-        drawdown = (self.peak_balance - self.current_balance) / self.peak_balance
-        if drawdown >= config.MAX_DRAWDOWN_KILL_SWITCH:
+        if self.drawdown() >= config.MAX_DRAWDOWN_KILL_SWITCH:
             self._engage_kill_switch(
-                f"Drawdown {drawdown:.1%} exceeded {config.MAX_DRAWDOWN_KILL_SWITCH:.0%} threshold"
+                f"Drawdown {self.drawdown():.1%} exceeded {config.MAX_DRAWDOWN_KILL_SWITCH:.0%} threshold"
             )
+
+    def drawdown(self) -> float:
+        """Fall from the peak, counting unrealised PnL."""
+        return (self.peak_balance - self.current_balance - self.open_pnl) / self.peak_balance
+
+    def mark_to_market(self, balance: float, equity: float) -> bool:
+        """Update from an open position. Returns True if the drawdown limit is breached.
+
+        The peak follows equity, as in the backtests the limit was chosen from.
+        """
+        self.current_balance = balance
+        self.open_pnl        = equity - balance
+        self.peak_balance    = max(self.peak_balance, equity)
+        return self.drawdown() >= config.MAX_DRAWDOWN_KILL_SWITCH
 
     def restore(self, state: dict) -> None:
         """Restore state from persisted trade history after a restart."""
@@ -138,11 +153,25 @@ class RiskEngine:
 
     def disengage_kill_switch(self):
         """Manual reset — called from ops or toggle script."""
+        self._reset_peak_after_drawdown_stop()
         self.kill_switch = False
         if os.path.exists(config.KILL_SWITCH_FILE):
             with open(config.KILL_SWITCH_FILE, "w") as f:
                 json.dump({"active": False, "reason": "manually reset"}, f)
         logger.warning("Kill switch disengaged manually")
+
+    def _reset_peak_after_drawdown_stop(self):
+        """Measure drawdown afresh after a drawdown stop, or the next trade would trip it again."""
+        try:
+            reason = json.loads(Path(config.KILL_SWITCH_FILE).read_text()).get("reason", "")
+            state  = json.loads(Path(config.TREND_STATE_FILE).read_text())
+        except FileNotFoundError:
+            return
+        if reason.startswith("Drawdown") and state.get("position") == "flat":
+            state["peak_equity"] = state["balance"]
+            tmp = Path(f"{config.TREND_STATE_FILE}.tmp")
+            tmp.write_text(json.dumps(state, indent=2))
+            os.replace(tmp, config.TREND_STATE_FILE)
 
     def _load_kill_switch(self) -> bool:
         try:
@@ -168,11 +197,10 @@ class RiskEngine:
 
     def summary(self) -> str:
         """Return a single-line status string suitable for Telegram heartbeats and log lines."""
-        drawdown = (self.peak_balance - self.current_balance) / self.peak_balance
         daily_pnl = self.current_balance - self.daily_start_balance
         return (
             f"Balance=${self.current_balance:.2f} | Peak=${self.peak_balance:.2f} | "
-            f"Drawdown={drawdown:.1%} | DailyPnL=${daily_pnl:+.2f} | "
+            f"Drawdown={self.drawdown():.1%} | DailyPnL=${daily_pnl:+.2f} | "
             f"Trades={self.trades_today}/{config.MAX_TRADES_PER_DAY} | "
             f"ConsecLoss={self.consecutive_losses} | KillSwitch={self.kill_switch}"
         )

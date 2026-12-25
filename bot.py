@@ -531,7 +531,7 @@ class PaperTradingEngine:
         net_pnl      = gross_pnl - exit_fee - pos["fee_paid"]
         pnl_pct      = net_pnl / pos["size_usdt"] * 100
 
-        self.balance += net_pnl
+        self.balance += gross_pnl - exit_fee   # entry fee already left the balance in enter()/add()
         self.in_trade = False
 
         result = {
@@ -562,7 +562,7 @@ class PaperTradingEngine:
         gross_pnl    = sign * (actual_exit - ep) / ep * pos["size_usdt"]
         net_pnl      = gross_pnl - exit_fee - pos["fee_paid"]
         pnl_pct      = net_pnl / pos["size_usdt"] * 100
-        self.balance += net_pnl
+        self.balance += gross_pnl - exit_fee   # entry fee already left the balance in enter()/add()
         self.in_trade = False
         result = {
             **pos,
@@ -614,9 +614,15 @@ class TradingBot:
         if config.STRATEGY == "trend_filter":
             ts = load_trend_state()
             self._trend_last_ts = ts.get("last_decision_ts")
+            if ts.get("peak_equity"):
+                # Closed trades cannot show a peak reached while holding.
+                self.risk.peak_balance = ts["peak_equity"] * ledger.peak_scale_since(self.db, ts["updated_at"])
             if ts.get("position") == "long" and self.paper_eng:
                 self.paper_eng.in_trade = True
                 self.paper_eng.position = ts.get("position_detail", {})
+                # The rebuilt balance only knows closed trades; this fee is already spent.
+                self.paper_eng.balance -= self.paper_eng.position.get("fee_paid", 0)
+                self.risk.current_balance = self.paper_eng.balance
                 logger.info(
                     f"[TREND] Restored LONG position from state: "
                     f"entry={self.paper_eng.position.get('entry_price')} "
@@ -749,9 +755,9 @@ class TradingBot:
 
         want_long = close > sma
         holding = bool(self.paper_eng and self.paper_eng.in_trade)
+        breached = False
         if holding:
-            # Book balance ignores the unrealised loss, so it must not raise the peak.
-            self.risk.current_balance = self.paper_eng.balance
+            breached = self.risk.mark_to_market(self.paper_eng.balance, self.paper_eng.equity(close))
         elif self.paper_eng:
             self.risk.update_balance(self.paper_eng.balance)
 
@@ -763,6 +769,15 @@ class TradingBot:
         action = "hold"
         if not want_long and holding:
             action = self._trend_exit(close, last_ts)
+        elif breached:
+            # Sell first: an engaged switch stops all trading, which would strand the BTC.
+            action = self._trend_exit(close, last_ts, reason="KILL_SWITCH")
+            if not self.risk.kill_switch:      # exit costs only add to the drawdown; belt and braces
+                self.risk._engage_kill_switch("Drawdown limit reached while holding")
+            want_long = False
+        if holding and self.risk.kill_switch:
+            send_telegram(f"🛑 KILL SWITCH: sold to cash and stopped [PAPER]\n{self.risk.summary()}\n"
+                          f"Resume: python bot.py --toggle-kill-switch, then restart the bot")
         # After any exit (never buy just to sell), before any entry (so it is included).
         self._apply_deposits(close)
         if want_long and not holding:
@@ -821,16 +836,18 @@ class TradingBot:
         )
         return "enter_long"
 
-    def _trend_exit(self, price: float, candle_ts) -> str:
+    def _trend_exit(self, price: float, candle_ts, reason: str = "TREND_FLIP") -> str:
         """Go all-out to cash on a trend flip. Books PnL to risk + trades table."""
-        result = self.paper_eng.force_exit(price, reason="TREND_FLIP")
+        result = self.paper_eng.force_exit(price, reason=reason)
         if result:
             result["regime"] = "trend_down"
+            # record_trade adds the full PnL, so start from the balance before entry fees.
+            self.risk.current_balance = self.paper_eng.balance - result["pnl_usdt"]
             self.risk.record_trade(result["pnl_usdt"])
             log_trade(self.db, result)
             send_telegram(
                 f"🔴 TREND: exited to CASH [PAPER]\n"
-                f"BTC @ {result['exit_price']:.2f} (close < SMA{config.TREND_SMA_PERIOD})\n"
+                f"BTC @ {result['exit_price']:.2f} ({'kill switch' if reason == 'KILL_SWITCH' else f'close < SMA{config.TREND_SMA_PERIOD}'})\n"
                 f"PnL: ${result['pnl_usdt']:+.4f} ({result['pnl_pct']:+.2f}%)\n"
                 f"{self.risk.summary()}"
             )
@@ -848,6 +865,7 @@ class TradingBot:
             "position_detail": detail,
             "last_decision_ts": last_ts_iso,
             "balance":         round(self.risk.current_balance, 4),
+            "peak_equity":     self.risk.peak_balance,
             "updated_at":      datetime.now(timezone.utc).isoformat(),
         })
 
@@ -1046,7 +1064,7 @@ def main():
         risk = RiskEngine()
         if risk.kill_switch:
             risk.disengage_kill_switch()
-            print("Kill switch DISENGAGED")
+            print("Kill switch DISENGAGED — restart the bot to resume")
         else:
             risk._engage_kill_switch("Manual activation via CLI")
             print("Kill switch ENGAGED")
