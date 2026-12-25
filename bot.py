@@ -389,15 +389,11 @@ def build_exchange(live: bool = False):
         "enableRateLimit": True,
         "options":         {"defaultType": "spot"},
     }
+    exchange = ccxt.binance(params)
     if config.BINANCE_TESTNET:
-        params["options"]["urls"] = {
-            "api": {
-                "public":  "https://testnet.binance.vision/api",
-                "private": "https://testnet.binance.vision/api",
-            }
-        }
-    logger.info("Exchange: Binance")
-    return ccxt.binance(params)
+        exchange.set_sandbox_mode(True)    # setting options["urls"] is ignored: orders would be real
+    logger.info(f"Exchange: Binance{' TESTNET' if config.BINANCE_TESTNET else ''}")
+    return exchange
 
 
 def fetch_ohlcv_with_retry(exchange, symbol, timeframe, limit=300) -> pd.DataFrame | None:
